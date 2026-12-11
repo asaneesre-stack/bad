@@ -15,7 +15,7 @@
       object-src 'none';
       base-uri 'self';
     ">
-    <title>B&B Admin v25-04-10</title>
+    <title>B&B Admin v26-12-11</title>
     <meta name="app-version" content="25.04.10">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
     <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
@@ -539,6 +539,7 @@
         <section id="match-setup" class="view">
             <div class="card">
                 <h2>🎮 จัดคู่เล่นแบดมินตัน</h2>
+                <div id="duo-panel"></div>
                 
                 <div style="margin-bottom: 2rem; padding-bottom: 2rem; border-bottom: 2px solid var(--light);">
                     <h3 style="margin: 0 0 1rem 0; color: var(--primary); display: flex; align-items: center; gap: 0.5rem; font-size: 1.2rem;">
@@ -1516,6 +1517,14 @@
             });
         } catch(e) { console.warn('child_changed listener failed:', e); }
 
+        // 🤝 Duo listener — ผู้เล่นขอ/ตอบรับจากแอป ต้องเห็นทันที
+        let _duoCleaned = false;
+        firebase.database().ref('badmintonState/duos').on('value', snap => {
+            appState.duos = snap.val() || {};
+            if (!_duoCleaned) { _duoCleaned = true; try { DuoUtils.cleanupOld(); } catch(_) {} }
+            try { DuoUI.render(); } catch(_) {}
+        });
+
         // Global payment listener — ทำงานตลอด ไม่ขึ้นกับแท็บที่เปิด
         // เก็บ snapshot เก่าเพื่อเทียบหา pending ใหม่
         let _lastPaymentSnapshot = null;
@@ -2125,6 +2134,148 @@
     }
     window.guarded = guarded;
     window.rateLimit = rateLimit;
+
+    // ============================================================
+    // 🤝 DUO — คู่ที่อยากอยู่ทีมเดียวกัน (เฉพาะวันนี้)
+    // เก็บที่ badmintonState/duos/{minId_maxId} = {a, b, status:'pending'|'active', by, date, ts}
+    // - สุ่มคู่: ถ้าคู่ Duo ว่างทั้งคู่ → ดึงมาด้วยกัน + อยู่ทีมเดียวกัน
+    // - ถ้าอีกคนไม่ว่าง (เล่นอยู่/พัก/ยังไม่มา) → ลงคนเดียวได้ตามปกติ
+    // - จัดคู่เอง (manual) แยกกันได้เสมอ
+    // ============================================================
+    const DuoUtils = {
+        today() {
+            return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' }); // YYYY-MM-DD
+        },
+        key(a, b) { a = +a; b = +b; return a < b ? `${a}_${b}` : `${b}_${a}`; },
+        all() {
+            const t = this.today();
+            return Object.entries(appState.duos || {})
+                .filter(([k, d]) => d && d.date === t)
+                .map(([k, d]) => ({ ...d, key: k }));
+        },
+        active() { return this.all().filter(d => d.status === 'active'); },
+        partnerOf(id) {
+            id = +id;
+            const d = this.active().find(d => +d.a === id || +d.b === id);
+            return d ? (+d.a === id ? +d.b : +d.a) : null;
+        },
+        // เลือก 4 คนจาก list ที่เรียงลำดับความสำคัญแล้ว (รับได้ทั้ง player object หรือ {id})
+        // คู่ Duo ที่ว่างทั้งคู่จะถูกดึงมาด้วยกันเสมอ
+        pickFour(list) {
+            const byId = new Map(list.map(x => [+x.id, x]));
+            const used = new Set();
+            const units = [];
+            list.forEach(x => {
+                const id = +x.id;
+                if (used.has(id)) return;
+                used.add(id);
+                const pid = this.partnerOf(id);
+                if (pid !== null && byId.has(pid) && !used.has(pid)) {
+                    used.add(pid);
+                    units.push([x, byId.get(pid)]);
+                } else {
+                    units.push([x]);
+                }
+            });
+            const out = [];
+            for (const u of units) {
+                if (out.length + u.length <= 4) out.push(...u);
+                if (out.length === 4) break;
+            }
+            return out.length === 4 ? out : list.slice(0, 4);
+        },
+        // จัดทีมให้ Duo อยู่ฝั่งเดียวกัน — ถ้าไม่มี Duo ใช้ทีมเดิม
+        arrange(team1, team2) {
+            const all = [...team1, ...team2].map(Number);
+            const pairs = [];
+            all.forEach(id => {
+                const p = this.partnerOf(id);
+                if (p !== null && all.includes(p) && id < p) pairs.push([id, p]);
+            });
+            if (pairs.length === 0) return { team1, team2 };
+            const t1 = pairs[0];
+            const t2 = pairs[1] || all.filter(id => !t1.includes(id));
+            return { team1: t1, team2: t2 };
+        },
+        _ref(path) { return firebase.database().ref('badmintonState/duos' + (path ? '/' + path : '')); },
+        // ตั้ง Duo ทันที (admin) — ลบ Duo/คำขอเดิมของทั้งสองคน
+        makeActive(a, b, by) {
+            a = +a; b = +b;
+            if (!a || !b || a === b) return Promise.reject(new Error('เลือกผู้เล่น 2 คนที่ไม่ซ้ำกัน'));
+            const up = {};
+            this.all().forEach(d => {
+                if ([+d.a, +d.b].some(x => x === a || x === b)) up[d.key] = null;
+            });
+            up[this.key(a, b)] = { a, b, status: 'active', by: by || 'admin', date: this.today(), ts: Date.now() };
+            return this._ref().update(up);
+        },
+        remove(key) { return this._ref(key).remove(); },
+        // ลบของวันเก่าทิ้ง
+        cleanupOld() {
+            const t = this.today();
+            const up = {};
+            Object.entries(appState.duos || {}).forEach(([k, d]) => { if (!d || d.date !== t) up[k] = null; });
+            if (Object.keys(up).length) this._ref().update(up).catch(() => {});
+        }
+    };
+    window.DuoUtils = DuoUtils;
+
+    const DuoUI = {
+        render() {
+            const el = document.getElementById('duo-panel');
+            if (!el) return;
+            const name = id => escapeHtml(PlayerUtils.getById(+id)?.name || '#' + id);
+            const list = DuoUtils.all();
+            const active  = list.filter(d => d.status === 'active');
+            const pending = list.filter(d => d.status === 'pending');
+            const inDuo = new Set(active.flatMap(d => [+d.a, +d.b]));
+            const opts = (appState.players || [])
+                .filter(p => p.isCheckedIn && !inDuo.has(+p.id))
+                .map(p => `<option value="${+p.id}">${escapeHtml(p.name)} (${escapeHtml(p.skill || '')})</option>`).join('');
+
+            el.innerHTML = `
+              <div style="margin-bottom:1.5rem;padding:0.9rem 1rem;background:#f5f0ff;border:1px solid #d9c9ff;border-radius:12px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;margin-bottom:0.6rem;">
+                  <b style="color:#6d28d9;">🤝 Duo วันนี้ <span style="font-weight:400;color:#888;font-size:0.8rem;">(สุ่มคู่จะให้อยู่ทีมเดียวกัน)</span></b>
+                  <span style="background:#7c3aed;color:#fff;border-radius:10px;padding:1px 9px;font-size:0.78rem;">${active.length}</span>
+                </div>
+                ${active.length ? active.map(d => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;background:#fff;border-radius:8px;padding:0.45rem 0.7rem;margin-bottom:0.35rem;">
+                    <span>🤝 <b>${name(d.a)}</b> + <b>${name(d.b)}</b></span>
+                    <button onclick="DuoUI.removeDuo('${d.key}')" style="background:#fee2e2;color:#b91c1c;border:none;border-radius:6px;padding:0.25rem 0.6rem;font-size:0.8rem;cursor:pointer;min-height:unset;">แยก</button>
+                  </div>`).join('') : '<div style="color:#999;font-size:0.85rem;margin-bottom:0.35rem;">ยังไม่มี Duo</div>'}
+                ${pending.length ? `<div style="font-size:0.8rem;color:#888;margin:0.5rem 0 0.3rem;">⏳ คำขอที่รอตอบ</div>` + pending.map(d => {
+                    const from = +d.by, to = +d.a === from ? +d.b : +d.a;
+                    return `<div style="display:flex;align-items:center;justify-content:space-between;background:#fffbeb;border-radius:8px;padding:0.4rem 0.7rem;margin-bottom:0.35rem;font-size:0.88rem;">
+                      <span>${name(from)} → ${name(to)}</span>
+                      <span style="display:flex;gap:0.3rem;">
+                        <button onclick="DuoUI.approve(${+d.a},${+d.b})" style="background:#dcfce7;color:#15803d;border:none;border-radius:6px;padding:0.25rem 0.6rem;font-size:0.8rem;cursor:pointer;min-height:unset;">อนุมัติ</button>
+                        <button onclick="DuoUI.removeDuo('${d.key}')" style="background:#f3f4f6;color:#666;border:none;border-radius:6px;padding:0.25rem 0.6rem;font-size:0.8rem;cursor:pointer;min-height:unset;">ลบ</button>
+                      </span></div>`;
+                  }).join('') : ''}
+                <div style="display:flex;gap:0.4rem;flex-wrap:wrap;margin-top:0.6rem;">
+                  <select id="duo-sel-a" style="flex:1;min-width:120px;"><option value="">— คนที่ 1 —</option>${opts}</select>
+                  <select id="duo-sel-b" style="flex:1;min-width:120px;"><option value="">— คนที่ 2 —</option>${opts}</select>
+                  <button onclick="DuoUI.add()" style="background:#7c3aed;color:#fff;border:none;border-radius:8px;padding:0.45rem 0.9rem;font-weight:700;cursor:pointer;">🤝 จับ Duo</button>
+                </div>
+              </div>`;
+        },
+        add() {
+            const a = +document.getElementById('duo-sel-a').value;
+            const b = +document.getElementById('duo-sel-b').value;
+            if (!a || !b || a === b) { showError('เลือกผู้เล่น 2 คนที่ไม่ซ้ำกัน'); return; }
+            DuoUtils.makeActive(a, b, 'admin')
+                .then(() => { showSuccess('🤝 จับ Duo แล้ว'); auditLog && auditLog('duo_add', { a, b }); })
+                .catch(e => showError('ไม่สำเร็จ: ' + (e.message || e)));
+        },
+        approve(a, b) {
+            DuoUtils.makeActive(a, b, 'admin').then(() => showSuccess('อนุมัติ Duo แล้ว')).catch(e => showError('ไม่สำเร็จ: ' + (e.message || e)));
+        },
+        removeDuo(key) {
+            DuoUtils.remove(key).then(() => showSuccess('แยก Duo แล้ว')).catch(e => showError('ไม่สำเร็จ: ' + (e.message || e)));
+        }
+    };
+    window.DuoUI = DuoUI;
 
     const App = {
         /**
@@ -6388,6 +6539,7 @@
             uiState.manualSelectionOrder = [];
             
             this.updateQueueDisplay();
+            try { DuoUI.render(); } catch(_) {}
         },
 
         renderCourtSelectDropdown: function(targetId) {
@@ -6776,8 +6928,9 @@ if (btnViewQueue) {
                 return skillB - skillA;
             });
 
-            queue.team1 = [shuffled[0], shuffled[3]];
-            queue.team2 = [shuffled[1], shuffled[2]];
+            const _arr = DuoUtils.arrange([shuffled[0], shuffled[3]], [shuffled[1], shuffled[2]]); // 🤝
+            queue.team1 = _arr.team1;
+            queue.team2 = _arr.team2;
 
             saveState();
             this.renderQueueList();
@@ -7006,14 +7159,15 @@ if (btnViewQueue) {
             }
 
             const shuffledPlayers = checkedInPlayers.sort(() => 0.5 - Math.random());
-            const selectedPlayers = shuffledPlayers.slice(0, 4);
+            const selectedPlayers = DuoUtils.pickFour(shuffledPlayers); // 🤝 ดึงคู่ Duo มาด้วยกัน
 
             selectedPlayers.sort((a, b) =>
                 getSkillValue(b.skill) - getSkillValue(a.skill)
             );
 
-            const team1Ids = [selectedPlayers[0].id, selectedPlayers[3].id];
-            const team2Ids = [selectedPlayers[1].id, selectedPlayers[2].id];
+            const { team1: team1Ids, team2: team2Ids } = DuoUtils.arrange(
+                [selectedPlayers[0].id, selectedPlayers[3].id],
+                [selectedPlayers[1].id, selectedPlayers[2].id]); // 🤝 Duo อยู่ทีมเดียวกัน
 
             const team1Names = team1Ids.map(id => PlayerUtils.getById(id).name).join(' & ');
             const team2Names = team2Ids.map(id => PlayerUtils.getById(id).name).join(' & ');
@@ -7047,11 +7201,11 @@ if (btnViewQueue) {
 
             playerStats.sort((a, b) => a.gameCount - b.gameCount);
 
-            const top4 = playerStats.slice(0, 4);
+            const top4 = DuoUtils.pickFour(playerStats); // 🤝
             top4.sort((a, b) => a.skillValue - b.skillValue);
 
-            const team1Ids = [top4[0].id, top4[3].id];
-            const team2Ids = [top4[1].id, top4[2].id];
+            const { team1: team1Ids, team2: team2Ids } = DuoUtils.arrange(
+                [top4[0].id, top4[3].id], [top4[1].id, top4[2].id]); // 🤝
 
             const team1Names = team1Ids.map(id => escapeHtml(PlayerUtils.getById(id).name)).join(' & ');
             const team2Names = team2Ids.map(id => escapeHtml(PlayerUtils.getById(id).name)).join(' & ');
@@ -7076,14 +7230,15 @@ if (btnViewQueue) {
             }
 
             const shuffledPlayers = checkedInPlayers.sort(() => 0.5 - Math.random());
-            const selectedPlayers = shuffledPlayers.slice(0, 4);
+            const selectedPlayers = DuoUtils.pickFour(shuffledPlayers); // 🤝 ดึงคู่ Duo มาด้วยกัน
 
             selectedPlayers.sort((a, b) =>
                 getSkillValue(b.skill) - getSkillValue(a.skill)
             );
 
-            const team1Ids = [selectedPlayers[0].id, selectedPlayers[3].id];
-            const team2Ids = [selectedPlayers[1].id, selectedPlayers[2].id];
+            const { team1: team1Ids, team2: team2Ids } = DuoUtils.arrange(
+                [selectedPlayers[0].id, selectedPlayers[3].id],
+                [selectedPlayers[1].id, selectedPlayers[2].id]); // 🤝 Duo อยู่ทีมเดียวกัน
 
             const team1Names = team1Ids.map(id => PlayerUtils.getById(id).name).join(' & ');
             const team2Names = team2Ids.map(id => PlayerUtils.getById(id).name).join(' & ');
@@ -8095,13 +8250,14 @@ if (btnViewQueue) {
     function skillScore(s){ return skillRank[s] || 1; }
     const newQueues = [];
     let idCounter = Math.max(0, ...(appState.matchQueues||[]).map(q=>q.id||0)) + 1;
-    for (let i=0;i+3<candidates.length;i+=4){
-      const group = candidates.slice(i,i+4);
+    let rest = candidates.slice();
+    while (rest.length >= 4){
+      const group = DuoUtils.pickFour(rest); // 🤝 ดึงคู่ Duo มาด้วยกัน
+      rest = rest.filter(p => !group.includes(p));
       // sort by skill to split strong & weak
       group.sort((a,b)=> (skillScore(b.skill)-skillScore(a.skill)));
-      // simple balance: strongest+weakest vs 2nd+3rd
-      const team1 = [group[0].id, group[3].id];
-      const team2 = [group[1].id, group[2].id];
+      // simple balance: strongest+weakest vs 2nd+3rd → แล้วให้ Duo อยู่ทีมเดียวกัน
+      const { team1, team2 } = DuoUtils.arrange([group[0].id, group[3].id], [group[1].id, group[2].id]);
       newQueues.push({ id: idCounter++, team1, team2, createdAt: Date.now() });
     }
     if (!newQueues.length){
