@@ -1523,7 +1523,7 @@
             DayPhotos.map = snap.val() || {};
             if (!_dayPhotoCleaned) { _dayPhotoCleaned = true; DayPhotos.cleanupOld().catch(()=>{}); }
             DayPhotos._rerender();
-        });
+        }, err => console.error('[DayPhotos] listen error (Database Rules?):', err));
 
         // 🤝 Duo listener — ผู้เล่นขอ/ตอบรับจากแอป ต้องเห็นทันที
         let _duoCleaned = false;
@@ -2164,13 +2164,19 @@
             pid = +pid;
             const player = PlayerUtils.getById(pid);
             if (!player) return;
+            // ✅ FIX: ต้องแปะ input ไว้ในหน้า — iOS Safari ทิ้ง input ที่ไม่ได้อยู่ในหน้า ทำให้ถ่ายเสร็จแล้วเงียบ
+            const old = document.getElementById('dayphoto-input');
+            if (old) old.remove();
             const input = document.createElement('input');
+            input.id = 'dayphoto-input';
             input.type = 'file';
             input.accept = 'image/*';
             input.setAttribute('capture', 'environment');
+            input.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;';
+            document.body.appendChild(input);
             input.onchange = async (e) => {
-                const file = e.target.files[0];
-                if (!file) return;
+                const file = e.target.files && e.target.files[0];
+                if (!file) { input.remove(); return; }
                 if (!file.type.startsWith('image/')) { showError('กรุณาเลือกไฟล์รูปภาพเท่านั้น'); return; }
                 try {
                     showSyncStatus('🖼️ กำลังย่อรูป...', '#0ea5e9');
@@ -2183,12 +2189,25 @@
                     // ลบรูปวันนี้อันเก่า (ถ้ามี)
                     const old = this.map[pid];
                     if (old && old.path) { try { await firebase.storage().ref(old.path).delete(); } catch(_) {} }
-                    await this._ref(pid).set({ url, path, date: this.today(), ts: Date.now(), name: player.name });
+                    const rec = { url, path, date: this.today(), ts: Date.now(), name: player.name };
+                    // ✅ แสดงทันทีในเครื่องนี้ ไม่ต้องรอ listener
+                    this.map[pid] = rec;
+                    this._rerender();
+                    try {
+                        await this._ref(pid).set(rec);
+                    } catch (dbErr) {
+                        console.error('dayPhotos write error:', dbErr);
+                        showError('⚠️ อัปรูปแล้ว แต่บันทึกข้อมูลไม่ได้ (Database Rules): ' + (dbErr.code || dbErr.message || dbErr));
+                        return;
+                    }
                     showSuccess(`📸 บันทึกรูปวันนี้ของ ${escapeHtml(player.name)} แล้ว`);
                 } catch (err) {
                     console.error('day photo error:', err);
-                    showError('❌ ถ่าย/อัพโหลดรูปไม่สำเร็จ: ' + (err.message || err));
+                    const code = err.code || '';
+                    const hint = code.includes('storage/unauthorized') ? ' — Storage Rules ไม่อนุญาตโฟลเดอร์ daily/' : '';
+                    showError('❌ ถ่าย/อัพโหลดรูปไม่สำเร็จ: ' + (code || err.message || err) + hint);
                 } finally {
+                    input.remove();
                     setTimeout(() => showSyncStatus('☁️ sync แล้ว', '#27ae60'), 1500);
                 }
             };
