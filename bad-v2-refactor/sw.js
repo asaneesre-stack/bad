@@ -1,4 +1,4 @@
-// sw.js — B&B Badminton Service Worker v10 (2026-12-11) — แก้เลขเวอร์ชันนี้ทุกครั้งที่อัปไฟล์ เพื่อให้แอปที่ติดตั้งแล้วขึ้นแถบ "มี version ใหม่"
+// sw.js — B&B Badminton Service Worker v11 (2026-12-11) — แก้เลขเวอร์ชันนี้ทุกครั้งที่อัปไฟล์ เพื่อให้แอปที่ติดตั้งแล้วขึ้นแถบ "มี version ใหม่"
 // ส่ง notification ปกติผ่าน APNs + apns-collapse-id
 // SW suppress onBackgroundMessage ป้องกัน duplicate
 

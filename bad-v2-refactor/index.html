@@ -9552,5 +9552,38 @@ setInterval(updateWaitBadgeColors,1000);
   <button class="fab-confirm" id="fab-confirm-btn" onclick="App.fabConfirm()">
     ✅ เพิ่มเข้าคิว (0/4)
   </button>
+
+<script>
+// 🔄 เช็คเวอร์ชันใหม่อัตโนมัติ (มือถือ/แอปที่ติดตั้งไว้ชอบค้างหน้าเก่า)
+// เทียบ Last-Modified ของไฟล์บน GitHub กับหน้าที่เปิดอยู่ — ไม่ต้องแก้เลขเวอร์ชันเอง
+(function () {
+  let shown = false;
+  async function check() {
+    if (shown || document.hidden) return;
+    try {
+      const url = location.pathname + '?_vc=' + Date.now();
+      const res = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+      const lm = res.headers.get('Last-Modified');
+      if (!lm) return;
+      const remote = new Date(lm).getTime(), local = new Date(document.lastModified).getTime();
+      if (!isNaN(remote) && !isNaN(local) && remote - local > 60 * 1000) showBanner();
+    } catch (_) {}
+  }
+  function showBanner() {
+    shown = true;
+    const b = document.createElement('div');
+    b.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:100000;background:linear-gradient(135deg,#8b5cf6,#6d28d9);color:#fff;padding:10px 14px;display:flex;align-items:center;gap:10px;font-family:Sarabun,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.25);';
+    b.innerHTML = '<div style="font-size:1.3rem;">🚀</div><div style="flex:1;"><b>มีเวอร์ชันใหม่!</b><div style="font-size:0.75rem;opacity:0.9;">กดอัพเดทเพื่อโหลดหน้าใหม่</div></div>' +
+      '<button id="adm-upd" style="background:#fff;color:#6d28d9;border:none;border-radius:8px;padding:7px 14px;font-weight:800;cursor:pointer;">อัพเดท</button>' +
+      '<button id="adm-upd-x" style="background:transparent;color:#fff;border:none;font-size:1.2rem;cursor:pointer;">×</button>';
+    document.body.appendChild(b);
+    b.querySelector('#adm-upd').onclick = () => location.replace(location.pathname + '?v=' + Date.now() + location.hash);
+    b.querySelector('#adm-upd-x').onclick = () => { b.remove(); shown = false; };
+  }
+  setTimeout(check, 4000);
+  setInterval(check, 5 * 60 * 1000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+})();
+</script>
 </body>
 </html>

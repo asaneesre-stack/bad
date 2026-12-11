@@ -1096,7 +1096,7 @@
           <div style="font-weight:800; font-size:0.92rem;">มี version ใหม่!</div>
           <div style="font-size:0.72rem; opacity:0.9;">กดอัพเดทเพื่อใช้ฟีเจอร์ล่าสุด</div>
         </div>
-        <button onclick="window.location.reload()" style="background:#fff;color:#6d28d9;border:none;padding:7px 14px;border-radius:8px;font-weight:800;font-size:0.85rem;cursor:pointer;white-space:nowrap;-webkit-tap-highlight-color:transparent;">
+        <button onclick="bbHardReload()" style="background:#fff;color:#6d28d9;border:none;padding:7px 14px;border-radius:8px;font-weight:800;font-size:0.85rem;cursor:pointer;white-space:nowrap;-webkit-tap-highlight-color:transparent;">
           อัพเดท
         </button>
         <button onclick="bbSnoozeUpdate()" style="background:transparent;color:#fff;border:none;padding:6px 8px;font-size:1.2rem;cursor:pointer;-webkit-tap-highlight-color:transparent;" title="ซ่อน 1 ชม">×</button>
@@ -1120,6 +1120,32 @@
         document.head.appendChild(style);
       }
     }
+
+    // ✅ โหลดหน้าใหม่แบบข้าม cache (มือถือ/แอปที่ติดตั้งไว้ชอบค้างหน้าเก่า)
+    window.bbHardReload = function() {
+      try {
+        const u = new URL(location.href);
+        u.searchParams.set('v', Date.now());
+        location.replace(u.toString());
+      } catch(_) { location.reload(); }
+    };
+
+    // ✅ เช็คเวอร์ชันใหม่จาก GitHub เอง — เทียบ Last-Modified ของไฟล์ (ไม่ต้องแก้เลขใน sw.js)
+    (function setupVersionCheck() {
+      async function check() {
+        if (document.hidden || document.getElementById('sw-update-toast')) return;
+        try {
+          const res = await fetch(location.pathname + '?_vc=' + Date.now(), { method: 'HEAD', cache: 'no-store' });
+          const lm = res.headers.get('Last-Modified');
+          if (!lm) return;
+          const remote = new Date(lm).getTime(), local = new Date(document.lastModified).getTime();
+          if (!isNaN(remote) && !isNaN(local) && remote - local > 60 * 1000) showUpdateToast();
+        } catch(_) {}
+      }
+      setTimeout(check, 5000);
+      setInterval(check, 5 * 60 * 1000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+    })();
 
     // ✅ ปิด banner 1 ชม (snooze)
     window.bbSnoozeUpdate = function() {
