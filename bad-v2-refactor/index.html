@@ -2154,6 +2154,14 @@
                 .map(([k, d]) => ({ ...d, key: k }));
         },
         active() { return this.all().filter(d => d.status === 'active'); },
+        // สีประจำคู่ (คู่เดียวกันสีเดียวกัน) — ใช้แสดงในตารางจัดเอง
+        COLORS: ['#8b5cf6', '#ec4899', '#14b8a6', '#3b82f6', '#84cc16', '#f43f5e'],
+        colorOf(id) {
+            id = +id;
+            const list = this.active().sort((x, y) => (x.ts || 0) - (y.ts || 0));
+            const i = list.findIndex(d => +d.a === id || +d.b === id);
+            return i < 0 ? null : this.COLORS[i % this.COLORS.length];
+        },
         partnerOf(id) {
             id = +id;
             const d = this.active().find(d => +d.a === id || +d.b === id);
@@ -2241,7 +2249,7 @@
                 </div>
                 ${active.length ? active.map(d => `
                   <div style="display:flex;align-items:center;justify-content:space-between;background:#fff;border-radius:8px;padding:0.45rem 0.7rem;margin-bottom:0.35rem;">
-                    <span>🤝 <b>${name(d.a)}</b> + <b>${name(d.b)}</b></span>
+                    <span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${DuoUtils.colorOf(d.a)};margin-right:6px;"></span><b>${name(d.a)}</b> + <b>${name(d.b)}</b></span>
                     <button onclick="DuoUI.removeDuo('${d.key}')" style="background:#fee2e2;color:#b91c1c;border:none;border-radius:6px;padding:0.25rem 0.6rem;font-size:0.8rem;cursor:pointer;min-height:unset;">แยก</button>
                   </div>`).join('') : '<div style="color:#999;font-size:0.85rem;margin-bottom:0.35rem;">ยังไม่มี Duo</div>'}
                 ${pending.length ? `<div style="font-size:0.8rem;color:#888;margin:0.5rem 0 0.3rem;">⏳ คำขอที่รอตอบ</div>` + pending.map(d => {
@@ -7055,6 +7063,21 @@ if (btnViewQueue) {
                     ? `<div style="font-size:0.7rem;color:#e67e22;font-weight:700;margin-top:2px;">📋 คิว #${queueNums.join(', #')}</div>`
                     : '';
 
+                // 🤝 Duo — แถบสีบนการ์ด + ชื่อคู่เล็กๆ (คู่เดียวกัน = สีเดียวกัน) แสดงอย่างเดียว ไม่บังคับ
+                let duoTag = '';
+                const duoPartner = DuoUtils.partnerOf(player.id);
+                if (duoPartner !== null) {
+                    const c = DuoUtils.colorOf(player.id);
+                    card.style.borderTop = `4px solid ${c}`;
+                    // คู่ถูกเลือกแล้วแต่ตัวเองยังไม่ถูกเลือก → ขอบประสีเดียวกัน (ใบ้ว่าคู่อยู่ตรงนี้)
+                    if (!isSelected && uiState.manualSelectionOrder.includes(duoPartner)) {
+                        card.style.outline = `2px dashed ${c}`;
+                        card.style.outlineOffset = '-2px';
+                    }
+                    const pn = PlayerUtils.getById(duoPartner)?.name || '?';
+                    duoTag = `<div style="font-size:0.68rem;color:${c};font-weight:700;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">🤝 ${escapeHtml(pn)}</div>`;
+                }
+
                 card.dataset.playerId = player.id;
                 card.innerHTML = `
                     ${orderBadge}
@@ -7066,6 +7089,7 @@ if (btnViewQueue) {
                     <div class="player-skill"><span class="skill-badge skill-${skillClass}">${escapeHtml(player.skill)}</span></div>
                     <div style="font-size:0.8rem;color:#888;">${gameCount} เกม</div>
                     ${queueTag}
+                    ${duoTag}
                     <div class="wait-badge" style="font-size:0.75rem;min-height:1.1em;"></div>
                 `;
                 gridEl.appendChild(card);
