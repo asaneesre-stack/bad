@@ -1517,6 +1517,14 @@
             });
         } catch(e) { console.warn('child_changed listener failed:', e); }
 
+        // 📸 Day photos listener (admin เท่านั้น)
+        let _dayPhotoCleaned = false;
+        firebase.database().ref('dayPhotos').on('value', snap => {
+            DayPhotos.map = snap.val() || {};
+            if (!_dayPhotoCleaned) { _dayPhotoCleaned = true; DayPhotos.cleanupOld().catch(()=>{}); }
+            DayPhotos._rerender();
+        });
+
         // 🤝 Duo listener — ผู้เล่นขอ/ตอบรับจากแอป ต้องเห็นทันที
         let _duoCleaned = false;
         firebase.database().ref('badmintonState/duos').on('value', snap => {
@@ -1945,7 +1953,8 @@
         renderAvatar: (player, size = 'sm', showSkillTag = false) => {
             if (!player) return '';
             const skillClass = getSkillClass(player.skill);
-            const photoURL = player.photoURL || '';
+            // 📸 ไม่มีรูปโปรไฟล์ → ใช้รูปที่ถ่ายวันนี้ (เห็นเฉพาะหน้า admin)
+            const photoURL = player.photoURL || (typeof DayPhotos !== 'undefined' ? DayPhotos.urlFor(player.id) : '') || '';
             const inner = photoURL
                 ? `<img src="${escapeHtml(photoURL)}" alt="${escapeHtml(player.name)}" class="photo">`
                 : `<svg viewBox="0 0 24 24" fill="none">
@@ -2134,6 +2143,118 @@
     }
     window.guarded = guarded;
     window.rateLimit = rateLimit;
+
+    // ============================================================
+    // 📸 DAY PHOTOS — รูปถ่ายประจำวัน (admin เห็นคนเดียว) ล้างอัตโนมัติเมื่อข้ามวัน
+    // เก็บที่ /dayPhotos/{pid} = { url, path, date, ts }  (นอก badmintonState → หน้า display ไม่โหลด)
+    // ไฟล์รูปที่ Storage: daily/{YYYY-MM-DD}/{pid}_{ts}.jpg
+    // ⭐ ใช้เป็นรูปโปรไฟล์ → ย้ายไปเป็น photoURL ของผู้เล่น + โปรไฟล์ถาวร (ไม่ถูกล้าง)
+    // ============================================================
+    const DayPhotos = {
+        map: {},
+        today() { return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' }); },
+        _ref(pid) { return firebase.database().ref('dayPhotos' + (pid !== undefined ? '/' + (+pid) : '')); },
+        urlFor(pid) {
+            const d = this.map[+pid];
+            return (d && d.date === this.today() && d.url) ? d.url : '';
+        },
+        has(pid) { return !!this.urlFor(pid); },
+        // เปิดกล้องถ่ายรูป (มือถือ) / เลือกไฟล์ (คอม)
+        capture(pid) {
+            pid = +pid;
+            const player = PlayerUtils.getById(pid);
+            if (!player) return;
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'image/*';
+            input.setAttribute('capture', 'environment');
+            input.onchange = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                if (!file.type.startsWith('image/')) { showError('กรุณาเลือกไฟล์รูปภาพเท่านั้น'); return; }
+                try {
+                    showSyncStatus('🖼️ กำลังย่อรูป...', '#0ea5e9');
+                    const blob = await App._resizeImage(file, 400, 0.8);
+                    showSyncStatus('⏫ กำลังอัพโหลด...', '#0ea5e9');
+                    const path = `daily/${this.today()}/${pid}_${Date.now()}.jpg`;
+                    const ref = firebase.storage().ref(path);
+                    await ref.put(blob, { contentType: 'image/jpeg' });
+                    const url = await ref.getDownloadURL();
+                    // ลบรูปวันนี้อันเก่า (ถ้ามี)
+                    const old = this.map[pid];
+                    if (old && old.path) { try { await firebase.storage().ref(old.path).delete(); } catch(_) {} }
+                    await this._ref(pid).set({ url, path, date: this.today(), ts: Date.now(), name: player.name });
+                    showSuccess(`📸 บันทึกรูปวันนี้ของ ${escapeHtml(player.name)} แล้ว`);
+                } catch (err) {
+                    console.error('day photo error:', err);
+                    showError('❌ ถ่าย/อัพโหลดรูปไม่สำเร็จ: ' + (err.message || err));
+                } finally {
+                    setTimeout(() => showSyncStatus('☁️ sync แล้ว', '#27ae60'), 1500);
+                }
+            };
+            input.click();
+        },
+        async remove(pid, silent) {
+            pid = +pid;
+            const d = this.map[pid];
+            if (!d) return;
+            if (!silent && !confirm('ลบรูปวันนี้?')) return;
+            if (d.path) { try { await firebase.storage().ref(d.path).delete(); } catch(_) {} }
+            await this._ref(pid).remove().catch(()=>{});
+            if (!silent) showSuccess('ลบรูปวันนี้แล้ว');
+        },
+        // ⭐ ใช้รูปวันนี้เป็นรูปโปรไฟล์ถาวร
+        async promote(pid) {
+            pid = +pid;
+            const d = this.map[pid];
+            const idx = appState.players.findIndex(p => +p.id === pid);
+            if (!d || idx === -1) return;
+            const player = appState.players[idx];
+            if (!confirm(`ใช้รูปนี้เป็นรูปโปรไฟล์ของ "${player.name}" ถาวร?\n(สัปดาห์หน้าดึงจากโปรไฟล์มาก็มีรูปเลย)`)) return;
+            // ลบรูปโปรไฟล์เก่าของผู้เล่น (ถ้ามี และไม่ใช่ไฟล์ที่โปรไฟล์อื่นใช้)
+            if (player.photoPath && player.photoPath !== d.path) {
+                try { await firebase.storage().ref(player.photoPath).delete(); } catch(_) {}
+            }
+            player.photoURL = d.url;
+            player.photoPath = d.path;
+            const prof = (appState.playerProfiles || []).find(pr => pr.name === player.name);
+            if (prof) { prof.photoURL = d.url; prof.photoPath = d.path; }
+            saveState();
+            // เอาออกจากรายการรูปวันนี้ — แต่ไม่ลบไฟล์ (เป็นรูปโปรไฟล์แล้ว)
+            await this._ref(pid).remove().catch(()=>{});
+            showSuccess(`⭐ ตั้งเป็นรูปโปรไฟล์ของ ${escapeHtml(player.name)} แล้ว`);
+        },
+        // ล้างรูปของวันก่อนๆ (เรียกตอนเปิดหน้า admin)
+        async cleanupOld() {
+            const t = this.today();
+            const old = Object.entries(this.map).filter(([pid, d]) => !d || d.date !== t);
+            if (!old.length) return;
+            // อย่าลบไฟล์ที่ถูกใช้เป็นรูปโปรไฟล์อยู่
+            const inUse = new Set([...(appState.players || []), ...(appState.playerProfiles || [])].map(x => x && x.photoPath).filter(Boolean));
+            for (const [pid, d] of old) {
+                if (d && d.path && !inUse.has(d.path)) { try { await firebase.storage().ref(d.path).delete(); } catch(_) {} }
+                await this._ref(pid).remove().catch(()=>{});
+            }
+            console.log('[DayPhotos] ล้างรูปวันก่อน', old.length, 'รูป');
+        },
+        async clearAll() {
+            const n = Object.keys(this.map).length;
+            if (!n) { showSuccess('ไม่มีรูปวันนี้'); return; }
+            if (!confirm(`ลบรูปวันนี้ทั้งหมด ${n} รูป?`)) return;
+            for (const pid of Object.keys(this.map)) await this.remove(pid, true);
+            showSuccess('ลบรูปวันนี้ทั้งหมดแล้ว');
+        },
+        _rerender() {
+            try {
+                const v = document.querySelector('.view.active');
+                const id = v ? v.id : '';
+                if (id === 'player-management' && App.renderPlayerList) App.renderPlayerList(uiState.currentFilter || '');
+                if (id === 'check-in' && App.renderCheckInList) App.renderCheckInList();
+                if (id === 'active-matches' && App.renderActiveMatches) App.renderActiveMatches();
+            } catch(_) {}
+        }
+    };
+    window.DayPhotos = DayPhotos;
 
     // ============================================================
     // 🤝 DUO — คู่ที่อยากอยู่ทีมเดียวกัน (เฉพาะวันนี้)
@@ -2737,7 +2858,9 @@
         _renderPlayerCard: function(container, player) {
             const skillClass = getSkillClass(player.skill);
             const games = PlayerUtils.getGameCount(player.id);
-            const photoURL = player.photoURL || '';
+            const dayURL = DayPhotos.urlFor(player.id);
+            const photoURL = player.photoURL || dayURL || '';
+            const isDayOnly = !player.photoURL && !!dayURL;
             const inSelectMode = !!uiState.playerSelectMode;
             const isSelected = inSelectMode && this._selectedPlayerIds && this._selectedPlayerIds.has(player.id);
 
@@ -2769,6 +2892,9 @@
                     </div>
                     <div class="player-name-text">${escapeHtml(player.name)}</div>
                     <span class="game-pill">${games}</span>
+                    ${!inSelectMode ? `<button type="button" title="ถ่ายรูปวันนี้" onclick="event.stopPropagation(); DayPhotos.capture(${player.id})"
+                        style="position:absolute;top:4px;right:4px;width:26px;height:26px;min-height:unset;padding:0;border-radius:50%;border:none;
+                        background:${isDayOnly ? '#0ea5e9' : 'rgba(0,0,0,0.06)'};color:${isDayOnly ? '#fff' : '#64748b'};font-size:13px;cursor:pointer;line-height:26px;">📷</button>` : ''}
                 </div>
             `;
 
@@ -2785,7 +2911,10 @@
                             <div class="player-info-sub">${games} เกม${player.realName ? ' · ' + escapeHtml(player.realName) : ''}</div>
                             <div style="display:flex;gap:8px;align-items:center;margin-top:4px;flex-wrap:wrap;">
                                 <span style="font-size:0.7rem;color:#94a3b8;">📸 แตะที่รูปเพื่อเปลี่ยน</span>
-                                ${photoURL ? `<button onclick="event.stopPropagation(); App._deletePlayerPhoto(${player.id})" type="button" style="background:#fee2e2;color:#dc2626;border:none;padding:2px 8px;border-radius:6px;font-size:0.7rem;font-weight:700;cursor:pointer;min-height:unset;">🗑 ลบรูป</button>` : ''}
+                                ${player.photoURL ? `<button onclick="event.stopPropagation(); App._deletePlayerPhoto(${player.id})" type="button" style="background:#fee2e2;color:#dc2626;border:none;padding:2px 8px;border-radius:6px;font-size:0.7rem;font-weight:700;cursor:pointer;min-height:unset;">🗑 ลบรูป</button>` : ''}
+                                <button onclick="event.stopPropagation(); DayPhotos.capture(${player.id})" type="button" style="background:#e0f2fe;color:#0369a1;border:none;padding:2px 8px;border-radius:6px;font-size:0.7rem;font-weight:700;cursor:pointer;min-height:unset;">📷 ถ่ายรูปวันนี้</button>
+                                ${dayURL ? `<button onclick="event.stopPropagation(); DayPhotos.promote(${player.id})" type="button" style="background:#fef3c7;color:#b45309;border:none;padding:2px 8px;border-radius:6px;font-size:0.7rem;font-weight:700;cursor:pointer;min-height:unset;">⭐ ใช้เป็นรูปโปรไฟล์</button>
+                                <button onclick="event.stopPropagation(); DayPhotos.remove(${player.id})" type="button" style="background:#f1f5f9;color:#64748b;border:none;padding:2px 8px;border-radius:6px;font-size:0.7rem;font-weight:700;cursor:pointer;min-height:unset;">🗑 ลบรูปวันนี้</button>` : ''}
                             </div>
                         </div>
                         <button class="player-collapse-btn" onclick="App._togglePlayerCardEdit(${player.id})" type="button">▼</button>
@@ -6134,9 +6263,16 @@
                     ? `<div style="position:absolute;top:-3px;left:-3px;width:24px;height:24px;border-radius:50%;background:${isSelected?'#0ea5e9':'rgba(255,255,255,0.95)'};border:2px solid ${isSelected?'#0ea5e9':'#cbd5e1'};display:flex;align-items:center;justify-content:center;color:#fff;font-size:13px;font-weight:800;z-index:5;box-shadow:0 2px 6px rgba(0,0,0,0.15);">${isSelected?'✓':''}</div>`
                     : '';
 
-                if (restingBadge || selectCheck) card.style.position = 'relative';
+                card.style.position = 'relative';
+                // 📷 ถ่ายรูปวันนี้ — มุมขวาบน (กด = เปิดกล้อง ไม่เช็คอิน)
+                const hasDay = !player.photoURL && DayPhotos.has(player.id);
+                const camBtn = inSelectMode ? '' : `<button type="button" title="ถ่ายรูปวันนี้"
+                    onclick="event.stopPropagation(); DayPhotos.capture(${player.id})"
+                    style="position:absolute;top:4px;right:4px;width:28px;height:28px;min-height:unset;padding:0;border-radius:50%;border:none;
+                    background:${hasDay ? '#0ea5e9' : 'rgba(0,0,0,0.06)'};color:${hasDay ? '#fff' : '#64748b'};font-size:14px;cursor:pointer;z-index:4;">📷</button>`;
 
                 card.innerHTML = `
+                    ${camBtn}
                     ${selectCheck}
                     ${restingBadge}
                     <div style="display:flex; justify-content:center; margin-bottom:6px;">
