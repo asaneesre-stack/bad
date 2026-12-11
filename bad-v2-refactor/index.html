@@ -2368,6 +2368,171 @@
     };
     window.DuoUtils = DuoUtils;
 
+    // ============================================================
+    // 🧠 SMART MATCH — ลดการเจอคู่เดิมซ้ำ (เฉพาะวันนี้)
+    // นับจาก: เกมที่จบแล้ววันนี้ + เกมที่กำลังเล่น + คิวที่รออยู่
+    // ใช้กับปุ่มสุ่มทุกแบบ (จัดเอง/คิวจัดเอง ไม่บังคับ) และยังเคารพ Duo
+    // ============================================================
+    const SmartMatch = {
+        W_OPP: 3,      // เจอเป็นคู่แข่งซ้ำ (ต่อคู่ ต่อครั้ง)
+        W_PART: 2,     // เป็นคู่หูซ้ำ (ต่อคู่ ต่อครั้ง) — ไม่นับคู่ Duo
+        W_SKILL: 1.5,  // ฝีมือสองทีมห่างกัน (ต่อระดับ)
+        W_RANK: 0.8,   // ลำดับความสำคัญ (คิวเกมน้อยสุด/สุ่ม) — กันไม่ให้ข้ามคนรอนาน
+        TOP_N: 8,      // พิจารณาจากผู้เล่นลำดับต้นๆ กี่คน
+        _k(a, b) { a = +a; b = +b; return a < b ? a + '_' + b : b + '_' + a; },
+        build(extra, excludeQid) {
+            const opp = {}, part = {};
+            const add = (t1, t2) => {
+                t1 = (t1 || []).map(Number); t2 = (t2 || []).map(Number);
+                [[t1, t2], [t2, t1]].forEach(([a, b]) => a.forEach(x => b.forEach(y => { if (x < y) opp[this._k(x, y)] = (opp[this._k(x, y)] || 0) + 1; })));
+                [t1, t2].forEach(t => { if (t.length === 2) part[this._k(t[0], t[1])] = (part[this._k(t[0], t[1])] || 0) + 1; });
+            };
+            const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+            const seen = new Set();
+            Object.values(appState.history || {}).forEach(h => (h && Array.isArray(h.games) ? h.games : []).forEach(g => {
+                if (!g || seen.has(g.id) || !(g.endTime >= d0.getTime())) return;
+                seen.add(g.id); add(g.team1, g.team2);
+            }));
+            (appState.matches || []).forEach(m => add(m.team1, m.team2));
+            (appState.matchQueues || []).forEach(q => { if (excludeQid === undefined || q.id !== excludeQid) add(q.team1, q.team2); });
+            (extra || []).forEach(q => add(q.team1, q.team2));
+            return { opp, part };
+        },
+        _skill(id) { const p = PlayerUtils.getById(+id); return getSkillValue(p ? p.skill : 'N'); },
+        _splitScore(t1, t2, st) {
+            let sc = 0;
+            t1.forEach(a => t2.forEach(b => { sc += (st.opp[this._k(a, b)] || 0) * this.W_OPP; }));
+            [t1, t2].forEach(t => {
+                const isDuo = DuoUtils.partnerOf(t[0]) === +t[1];
+                if (!isDuo) sc += (st.part[this._k(t[0], t[1])] || 0) * this.W_PART;
+            });
+            const s1 = t1.reduce((x, id) => x + this._skill(id), 0), s2 = t2.reduce((x, id) => x + this._skill(id), 0);
+            return sc + Math.abs(s1 - s2) * this.W_SKILL;
+        },
+        _splits(ids) {
+            const [a, b, c, d] = ids.map(Number);
+            const all = [[[a, b], [c, d]], [[a, c], [b, d]], [[a, d], [b, c]]];
+            // Duo ต้องอยู่ทีมเดียวกัน
+            const ok = all.filter(([t1, t2]) => ids.every(x => {
+                const p = DuoUtils.partnerOf(x);
+                if (p === null || !ids.map(Number).includes(p)) return true;
+                return (t1.includes(+x) && t1.includes(p)) || (t2.includes(+x) && t2.includes(p));
+            }));
+            return ok.length ? ok : all;
+        },
+        // จัดทีมที่ดีที่สุดจาก 4 คน (แทน DuoUtils.arrange — signature เดียวกัน)
+        arrange(team1, team2, extra, excludeQid) {
+            try {
+                const ids = [...team1, ...team2];
+                if (ids.length !== 4) return DuoUtils.arrange(team1, team2);
+                const st = this.build(extra, excludeQid);
+                let best = null;
+                this._splits(ids).forEach(([t1, t2]) => {
+                    const sc = this._splitScore(t1, t2, st);
+                    if (!best || sc < best.sc) best = { sc, t1, t2 };
+                });
+                return { team1: best.t1, team2: best.t2 };
+            } catch (e) { console.warn('SmartMatch.arrange', e); return DuoUtils.arrange(team1, team2); }
+        },
+        // เลือก 4 คนจาก list ที่เรียงความสำคัญแล้ว (แทน DuoUtils.pickFour)
+        pickFour(list, extra) {
+            try {
+                if (!list || list.length <= 4) return DuoUtils.pickFour(list);
+                const st = this.build(extra);
+                const pool = new Map(list.map((x, i) => [+x.id, { x, rank: i }]));
+                // ผู้เล่นลำดับต้นๆ + คู่ Duo ของคนเหล่านั้น
+                const cand = list.slice(0, this.TOP_N);
+                cand.slice().forEach(x => {
+                    const p = DuoUtils.partnerOf(x.id);
+                    if (p !== null && pool.has(p) && !cand.some(c => +c.id === p)) cand.push(pool.get(p).x);
+                });
+                let best = null;
+                const n = cand.length;
+                for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) for (let k = j + 1; k < n; k++) for (let l = k + 1; l < n; l++) {
+                    const g = [cand[i], cand[j], cand[k], cand[l]];
+                    const ids = g.map(x => +x.id);
+                    // Duo: ถ้าคู่ว่างอยู่ ต้องมาด้วยกัน
+                    if (ids.some(id => { const p = DuoUtils.partnerOf(id); return p !== null && pool.has(p) && !ids.includes(p); })) continue;
+                    const rank = g.reduce((s, x) => s + pool.get(+x.id).rank, 0);
+                    let bestSplit = Infinity;
+                    this._splits(ids).forEach(([t1, t2]) => { bestSplit = Math.min(bestSplit, this._splitScore(t1, t2, st)); });
+                    const sc = bestSplit + rank * this.W_RANK;
+                    if (!best || sc < best.sc) best = { sc, g };
+                }
+                return best ? best.g : DuoUtils.pickFour(list);
+            } catch (e) { console.warn('SmartMatch.pickFour', e); return DuoUtils.pickFour(list); }
+        },
+        // รายการคู่ที่ซ้ำ (วันนี้) ของทีมนี้
+        repeats(t1, t2, excludeQid) {
+            const st = this.build(undefined, excludeQid);
+            const opp = [], part = [];
+            t1.forEach(a => t2.forEach(b => { const n = st.opp[this._k(a, b)] || 0; if (n) opp.push({ a: +a, b: +b, n }); }));
+            [t1, t2].forEach(t => {
+                if (t.length !== 2 || DuoUtils.partnerOf(t[0]) === +t[1]) return;
+                const n = st.part[this._k(t[0], t[1])] || 0;
+                if (n) part.push({ a: +t[0], b: +t[1], n });
+            });
+            return { opp, part, total: opp.reduce((x, r) => x + r.n, 0) + part.reduce((x, r) => x + r.n, 0) };
+        },
+        _nm(id) { return escapeHtml(PlayerUtils.getById(+id)?.name || '?'); },
+        _lines(rep) {
+            return [
+                ...rep.opp.map(r => `⚔️ <b>${this._nm(r.a)}</b> เจอ <b>${this._nm(r.b)}</b> มาแล้ว ${r.n} ครั้ง`),
+                ...rep.part.map(r => `🤝 <b>${this._nm(r.a)}</b> คู่กับ <b>${this._nm(r.b)}</b> มาแล้ว ${r.n} ครั้ง`)
+            ];
+        },
+        _same(x, y) {
+            const k = t => t.map(Number).sort((a, b) => a - b).join(',');
+            const a = [k(x.team1), k(x.team2)].sort().join('|'), b = [k(y.team1), k(y.team2)].sort().join('|');
+            return a === b;
+        },
+        // กล่องเตือนบนการ์ดคิว
+        queueWarningHtml(queue) {
+            try {
+                const rep = this.repeats(queue.team1, queue.team2, queue.id);
+                if (!rep.total) return '';
+                const fix = this.arrange(queue.team1, queue.team2, undefined, queue.id);
+                const better = !this._same(fix, queue) && this.repeats(fix.team1, fix.team2, queue.id).total < rep.total;
+                return `<div style="margin:0.5rem 0;padding:0.5rem 0.7rem;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;font-size:0.8rem;color:#9a3412;line-height:1.6;">
+                    ${this._lines(rep).join('<br>')}
+                    ${better ? `<div style="margin-top:0.35rem;"><button onclick="App.smartFixQueue(${queue.id})" style="background:#f97316;color:#fff;border:none;border-radius:6px;padding:0.3rem 0.7rem;font-size:0.78rem;font-weight:700;cursor:pointer;min-height:unset;">🔀 สลับให้ไม่ซ้ำ</button></div>` : ''}
+                </div>`;
+            } catch (e) { return ''; }
+        },
+        // กล่องยืนยันตอนจัดเอง — resolve: 'fix' | 'keep' | 'cancel'
+        review(t1, t2) {
+            const rep = this.repeats(t1, t2);
+            if (!rep.total) return Promise.resolve({ action: 'keep' });
+            const fix = this.arrange(t1, t2);
+            const fixRep = this.repeats(fix.team1, fix.team2);
+            const better = !this._same(fix, { team1: t1, team2: t2 }) && fixRep.total < rep.total;
+            const nm = t => t.map(id => this._nm(id)).join(' + ');
+            return new Promise(resolve => {
+                const ov = document.createElement('div');
+                ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:1rem;';
+                ov.innerHTML = `<div style="background:#fff;border-radius:14px;max-width:420px;width:100%;padding:1.1rem 1.2rem;box-shadow:0 20px 50px rgba(0,0,0,0.3);">
+                    <div style="font-weight:800;font-size:1.05rem;color:#9a3412;margin-bottom:0.5rem;">⚠️ เจอคู่ซ้ำวันนี้</div>
+                    <div style="font-size:0.9rem;color:#444;margin-bottom:0.4rem;"><b>${nm(t1)}</b> vs <b>${nm(t2)}</b></div>
+                    <div style="font-size:0.85rem;line-height:1.7;background:#fff7ed;border-radius:8px;padding:0.5rem 0.7rem;margin-bottom:0.7rem;">${this._lines(rep).join('<br>')}</div>
+                    ${better ? `<div style="font-size:0.85rem;background:#ecfdf5;border-radius:8px;padding:0.5rem 0.7rem;margin-bottom:0.8rem;">💡 แนะนำ: <b>${nm(fix.team1)}</b> vs <b>${nm(fix.team2)}</b>${fixRep.total ? ` <span style="color:#888;">(ซ้ำ ${fixRep.total})</span>` : ' <span style="color:#059669;">(ไม่ซ้ำ)</span>'}</div>` : `<div style="font-size:0.8rem;color:#888;margin-bottom:0.8rem;">จาก 4 คนนี้จัดทีมแบบอื่นก็ซ้ำพอๆ กัน — ลองเปลี่ยนคน</div>`}
+                    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                        ${better ? `<button data-a="fix" style="flex:1.3;background:#10b981;color:#fff;border:none;border-radius:8px;padding:0.6rem;font-weight:700;cursor:pointer;">🔀 ใช้แบบแนะนำ</button>` : ''}
+                        <button data-a="keep" style="flex:1;background:#e0f2fe;color:#0369a1;border:none;border-radius:8px;padding:0.6rem;font-weight:700;cursor:pointer;">✅ ใช้ตามเดิม</button>
+                        <button data-a="cancel" style="flex:0.7;background:#f1f5f9;color:#64748b;border:none;border-radius:8px;padding:0.6rem;font-weight:700;cursor:pointer;">แก้เอง</button>
+                    </div></div>`;
+                ov.addEventListener('click', e => {
+                    const b = e.target.closest('[data-a]');
+                    if (!b && e.target !== ov) return;
+                    const a = b ? b.dataset.a : 'cancel';
+                    ov.remove();
+                    resolve({ action: a, fix });
+                });
+                document.body.appendChild(ov);
+            });
+        }
+    };
+    window.SmartMatch = SmartMatch;
+
     const DuoUI = {
         render() {
             const el = document.getElementById('duo-panel');
@@ -6856,6 +7021,8 @@ if (btnViewQueue) {
                         </div>
                     </div>
 
+                    ${SmartMatch.queueWarningHtml(queue)}
+
                     <div class="queue-card-meta">
                         <span>👥 ${queue.team1.length + queue.team2.length} คน</span>
                         <span>🏸 Balanced</span>
@@ -6889,6 +7056,18 @@ if (btnViewQueue) {
 
                 listEl.appendChild(card);
             });
+        },
+
+        // 🔀 สลับทีมในคิวให้ซ้ำน้อยที่สุด
+        smartFixQueue: function(queueId) {
+            const q = (appState.matchQueues || []).find(x => x.id === queueId);
+            if (!q) return;
+            const fix = SmartMatch.arrange(q.team1, q.team2, undefined, q.id);
+            if (SmartMatch._same(fix, q)) { showSuccess('จัดแบบนี้ซ้ำน้อยสุดแล้ว'); return; }
+            q.team1 = fix.team1; q.team2 = fix.team2;
+            saveState();
+            this.renderQueueList();
+            showSuccess('🔀 สลับทีมให้แล้ว');
         },
 
         addToQueue: function(team1Ids, team2Ids) {
@@ -7091,7 +7270,7 @@ if (btnViewQueue) {
                 return skillB - skillA;
             });
 
-            const _arr = DuoUtils.arrange([shuffled[0], shuffled[3]], [shuffled[1], shuffled[2]]); // 🤝
+            const _arr = SmartMatch.arrange([shuffled[0], shuffled[3]], [shuffled[1], shuffled[2]]); // 🤝
             queue.team1 = _arr.team1;
             queue.team2 = _arr.team2;
 
@@ -7184,6 +7363,8 @@ if (btnViewQueue) {
                 });
             });
 
+            const _ord = uiState.manualSelectionOrder.slice();
+            const _rst = SmartMatch.build();
             players.forEach(player => {
                 const skillClass = getSkillClass(player.skill);
                 const gameCount = PlayerUtils.getGameCount(player.id);
@@ -7218,6 +7399,23 @@ if (btnViewQueue) {
                     ? `<div style="font-size:0.7rem;color:#e67e22;font-weight:700;margin-top:2px;">📋 คิว #${queueNums.join(', #')}</div>`
                     : '';
 
+                // ⚔️/🤝 ป้ายเจอซ้ำวันนี้ — เทียบกับคนที่เลือกไว้แล้ว (เฉพาะการ์ดที่ยังไม่ได้เลือก)
+                let repeatTag = '';
+                if (!isSelected && _ord.length < 4) {
+                    const nextT2 = _ord.length >= 2;
+                    const mates = nextT2 ? _ord.slice(2) : _ord.slice(0, 2);
+                    const opps  = nextT2 ? _ord.slice(0, 2) : _ord.slice(2);
+                    let oN = 0, pN = 0;
+                    opps.forEach(o => { oN += _rst.opp[SmartMatch._k(player.id, o)] || 0; });
+                    mates.forEach(m => { if (DuoUtils.partnerOf(player.id) !== +m) pN += _rst.part[SmartMatch._k(player.id, m)] || 0; });
+                    if (oN || pN) {
+                        repeatTag = `<div style="display:flex;gap:4px;justify-content:center;margin-top:2px;">
+                            ${oN ? `<span title="เคยเป็นคู่แข่งกับทีมตรงข้ามวันนี้" style="background:#fee2e2;color:#b91c1c;font-size:0.68rem;font-weight:800;border-radius:999px;padding:0 6px;">⚔️${oN}</span>` : ''}
+                            ${pN ? `<span title="เคยเป็นคู่หูกับเพื่อนร่วมทีมวันนี้" style="background:#dbeafe;color:#1d4ed8;font-size:0.68rem;font-weight:800;border-radius:999px;padding:0 6px;">🤝${pN}</span>` : ''}
+                        </div>`;
+                    }
+                }
+
                 // 🤝 Duo — แถบสีบนการ์ด + ชื่อคู่เล็กๆ (คู่เดียวกัน = สีเดียวกัน) แสดงอย่างเดียว ไม่บังคับ
                 let duoTag = '';
                 const duoPartner = DuoUtils.partnerOf(player.id);
@@ -7245,6 +7443,7 @@ if (btnViewQueue) {
                     <div style="font-size:0.8rem;color:#888;">${gameCount} เกม</div>
                     ${queueTag}
                     ${duoTag}
+                    ${repeatTag}
                     <div class="wait-badge" style="font-size:0.75rem;min-height:1.1em;"></div>
                 `;
                 gridEl.appendChild(card);
@@ -7301,9 +7500,19 @@ if (btnViewQueue) {
             this.renderManualSelectionGrid(players);
         },
 
-        confirmManualMatch: function(courtId) {
+        confirmManualMatch: function(courtId, _opt) {
             if (uiState.manualSelectionOrder.length !== 4) {
                 showError('กรุณาเลือกผู้เล่นให้ครบ 4 คน');
+                return;
+            }
+            // ⚠️ เช็คคู่ซ้ำวันนี้ก่อนยืนยัน
+            if (!(_opt && _opt._reviewed)) {
+                const o = uiState.manualSelectionOrder;
+                SmartMatch.review([o[0], o[1]], [o[2], o[3]]).then(r => {
+                    if (r.action === 'cancel') return;
+                    if (r.action === 'fix') uiState.manualSelectionOrder = [...r.fix.team1, ...r.fix.team2];
+                    this.confirmManualMatch(courtId, { _reviewed: true });
+                });
                 return;
             }
 
@@ -7338,13 +7547,13 @@ if (btnViewQueue) {
             }
 
             const shuffledPlayers = checkedInPlayers.sort(() => 0.5 - Math.random());
-            const selectedPlayers = DuoUtils.pickFour(shuffledPlayers); // 🤝 ดึงคู่ Duo มาด้วยกัน
+            const selectedPlayers = SmartMatch.pickFour(shuffledPlayers); // 🤝 ดึงคู่ Duo มาด้วยกัน
 
             selectedPlayers.sort((a, b) =>
                 getSkillValue(b.skill) - getSkillValue(a.skill)
             );
 
-            const { team1: team1Ids, team2: team2Ids } = DuoUtils.arrange(
+            const { team1: team1Ids, team2: team2Ids } = SmartMatch.arrange(
                 [selectedPlayers[0].id, selectedPlayers[3].id],
                 [selectedPlayers[1].id, selectedPlayers[2].id]); // 🤝 Duo อยู่ทีมเดียวกัน
 
@@ -7380,10 +7589,10 @@ if (btnViewQueue) {
 
             playerStats.sort((a, b) => a.gameCount - b.gameCount);
 
-            const top4 = DuoUtils.pickFour(playerStats); // 🤝
+            const top4 = SmartMatch.pickFour(playerStats); // 🤝
             top4.sort((a, b) => a.skillValue - b.skillValue);
 
-            const { team1: team1Ids, team2: team2Ids } = DuoUtils.arrange(
+            const { team1: team1Ids, team2: team2Ids } = SmartMatch.arrange(
                 [top4[0].id, top4[3].id], [top4[1].id, top4[2].id]); // 🤝
 
             const team1Names = team1Ids.map(id => escapeHtml(PlayerUtils.getById(id).name)).join(' & ');
@@ -7409,13 +7618,13 @@ if (btnViewQueue) {
             }
 
             const shuffledPlayers = checkedInPlayers.sort(() => 0.5 - Math.random());
-            const selectedPlayers = DuoUtils.pickFour(shuffledPlayers); // 🤝 ดึงคู่ Duo มาด้วยกัน
+            const selectedPlayers = SmartMatch.pickFour(shuffledPlayers); // 🤝 ดึงคู่ Duo มาด้วยกัน
 
             selectedPlayers.sort((a, b) =>
                 getSkillValue(b.skill) - getSkillValue(a.skill)
             );
 
-            const { team1: team1Ids, team2: team2Ids } = DuoUtils.arrange(
+            const { team1: team1Ids, team2: team2Ids } = SmartMatch.arrange(
                 [selectedPlayers[0].id, selectedPlayers[3].id],
                 [selectedPlayers[1].id, selectedPlayers[2].id]); // 🤝 Duo อยู่ทีมเดียวกัน
 
@@ -7505,9 +7714,19 @@ if (btnViewQueue) {
             }
         },
 
-        confirmManualQueue: function() {
+        confirmManualQueue: function(_opt) {
             if (uiState.manualSelectionOrder.length !== 4) {
                 showError('กรุณาเลือกผู้เล่นให้ครบ 4 คน');
+                return;
+            }
+            // ⚠️ เช็คคู่ซ้ำวันนี้ก่อนยืนยัน
+            if (!(_opt && _opt._reviewed)) {
+                const o = uiState.manualSelectionOrder;
+                SmartMatch.review([o[0], o[1]], [o[2], o[3]]).then(r => {
+                    if (r.action === 'cancel') return;
+                    if (r.action === 'fix') uiState.manualSelectionOrder = [...r.fix.team1, ...r.fix.team2];
+                    this.confirmManualQueue({ _reviewed: true });
+                });
                 return;
             }
             const team1Ids = [uiState.manualSelectionOrder[0], uiState.manualSelectionOrder[1]];
@@ -8431,12 +8650,12 @@ if (btnViewQueue) {
     let idCounter = Math.max(0, ...(appState.matchQueues||[]).map(q=>q.id||0)) + 1;
     let rest = candidates.slice();
     while (rest.length >= 4){
-      const group = DuoUtils.pickFour(rest); // 🤝 ดึงคู่ Duo มาด้วยกัน
+      const group = SmartMatch.pickFour(rest, newQueues); // 🤝 ดึงคู่ Duo มาด้วยกัน
       rest = rest.filter(p => !group.includes(p));
       // sort by skill to split strong & weak
       group.sort((a,b)=> (skillScore(b.skill)-skillScore(a.skill)));
       // simple balance: strongest+weakest vs 2nd+3rd → แล้วให้ Duo อยู่ทีมเดียวกัน
-      const { team1, team2 } = DuoUtils.arrange([group[0].id, group[3].id], [group[1].id, group[2].id]);
+      const { team1, team2 } = SmartMatch.arrange([group[0].id, group[3].id], [group[1].id, group[2].id], newQueues);
       newQueues.push({ id: idCounter++, team1, team2, createdAt: Date.now() });
     }
     if (!newQueues.length){
