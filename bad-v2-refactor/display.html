@@ -15,7 +15,7 @@
     object-src 'none';
     base-uri 'self';
   ">
-  <title>B&B Badminton v25-04-10</title>
+  <title>B&B Badminton v26-12-11</title>
   <meta name="app-version" content="25.04.10">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700;800&family=Teko:wght@600;700&display=swap" rel="stylesheet">
@@ -517,6 +517,9 @@
         <span id="my-status-availability-text">พร้อมเล่น</span>
       </button>
 
+      <!-- 🤝 Duo — ขอจับคู่อยู่ทีมเดียวกัน (เฉพาะวันนี้) -->
+      <div id="my-duo-box" style="margin-top:8px;"></div>
+
       <!-- Action Row: ประวัติ / Big Mode / เปลี่ยนรหัส -->
       <div style="display:flex; gap:6px; margin-top:8px;">
         <button onclick="showMyHistory()" style="flex:1; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.12); color:rgba(255,255,255,0.85); border-radius:10px; padding:8px; font-size:12px; font-weight:600; cursor:pointer;">
@@ -638,7 +641,9 @@
     const VAPID_KEY = 'BD-vk66KUrPc81hb11ejGGcN1LCaoeeNOMntAdJ-m8ycyhlFr8gmDWLLiiiEqtuqwG-PIriQ82JLBiYgGCr0Mmc';
 
     let _swRegistration = null;
-    let _pushGranted    = false;
+    // ✅ FIX: เคยอนุญาตแล้ว = granted ตั้งแต่เปิดแอป (เดิมต้องกด "เปิดเสียง" ทุกครั้ง)
+    let _pushGranted    = ('Notification' in window && Notification.permission === 'granted');
+    let _pushInitDone   = false;
     let _fcmToken       = null;
     let _onMessageRegistered = false;
 
@@ -1264,8 +1269,9 @@
       }
       // กรณียังไม่ขอ permission
       if (s.tier === 'pending') {
-        Notification.requestPermission().then(p => {
-          if (p === 'granted') {
+        requestPushPermission().then(granted => {
+          if (granted) {
+            watchedIds.forEach(pid => registerFCMToken(pid)); // ✅ FIX
             alert('✅ เปิดการแจ้งเตือนสำเร็จ!\n\nลองให้ admin ส่งแจ้งเตือนทดสอบ');
           }
           updateNotifBadge();
@@ -1601,7 +1607,12 @@
     }
 
     async function registerFCMToken(pid) {
-      if (!_swRegistration || !_pushGranted) return;
+      if (!_pushGranted) return;
+      if (!_swRegistration && 'serviceWorker' in navigator) {
+        // ✅ FIX: รอ Service Worker พร้อมก่อน (เดิม return เงียบๆ ถ้า SW ยังโหลดไม่เสร็จ)
+        try { _swRegistration = await navigator.serviceWorker.ready; } catch(_) {}
+      }
+      if (!_swRegistration) { console.warn('[FCM] no SW registration'); return; }
       try {
         const did = (()=>{
           let id = localStorage.getItem('bb-device-id');
@@ -1631,18 +1642,10 @@
           });
           if (cleanupPromises.length > 0) await Promise.all(cleanupPromises);
 
-          // เช็คอีกครั้งหลังลบ token เก่า
+          // ✅ FIX: ไม่เตะเครื่องนี้ออกแล้ว — หลายเครื่องติดตามคนเดียวกันได้ (เช่น ลงแอปใหม่/มี iPad/เพื่อนติดตามแทน)
+          // เดิม: เจอ token เครื่องอื่น → alert + เลิกติดตามทันที → noti หายกลางก๊วน
           const otherDevices = Object.keys(existing).filter(k => k !== did);
-          if (otherDevices.length > 0) {
-            const p = getPlayer(pid);
-            const name = p ? p.name : '???';
-            alert(`⚠️ ${name} กำลังถูกติดตามจากอุปกรณ์อื่นอยู่แล้ว
-ไม่สามารถติดตามซ้ำได้`);
-            watchedIds.delete(pid);
-            saveWatchedIds();
-            renderWatchBar();
-            return;
-          }
+          if (otherDevices.length > 0) console.log('[FCM] pid', pid, 'มีอุปกรณ์อื่นด้วย', otherDevices.length, 'เครื่อง — ลงทะเบียนต่อได้');
         }
 
         const messaging = firebase.messaging();
@@ -1852,8 +1855,14 @@
         try { showPaymentQR(); } catch(e) {}
       }
       // re-register token และ presence สำหรับ watchedIds ที่โหลดจาก localStorage
-      if (_pushGranted && watchedIds.size > 0) {
-        watchedIds.forEach(pid => { setupPresence(pid); setupDirectMessageListener(pid); registerFCMToken(pid); });
+      // ✅ FIX: ทำครั้งเดียวต่อการเปิดแอป (เดิมทำทุก snapshot)
+      if (!_pushInitDone && watchedIds.size > 0) {
+        _pushInitDone = true;
+        watchedIds.forEach(pid => {
+          setupPresence(pid);
+          setupDirectMessageListener(pid);
+          if (_pushGranted) registerFCMToken(pid);
+        });
       }
 
       // ✅ QR Self Check-in Mode — ถ้า URL มี ?checkin=1 แสดง check-in modal แทน Welcome
@@ -1905,6 +1914,8 @@
             saveWatchedIds();
             setupPresence(player.id);
             setupDirectMessageListener(player.id);
+            _pushInitDone = true;
+            if (_pushGranted) registerFCMToken(player.id); // ✅ FIX: เดิม auto-login ไม่ register token
             setTimeout(() => {
               showToast(`👋 ยินดีต้อนรับกลับ ${player.name}!`, '#10b981');
             }, 500);
@@ -2644,12 +2655,136 @@
         }
       }
 
+      // 🤝 Duo box
+      try { renderMyDuo(+myId); } catch(e) { console.warn('renderMyDuo', e); }
+
       // Update availability button (พร้อมเล่น/พัก)
       updateAvailabilityButton(me.availability || 'ready');
 
       // Notification status badge
       updateNotifStatusBadge();
     }
+
+    // ============================================================
+    // 🤝 DUO — ผู้เล่นขอจับคู่อยู่ทีมเดียวกัน (อีกฝ่ายต้องกดตกลง) เฉพาะวันนี้
+    // badmintonState/duos/{minId_maxId} = {a, b, status:'pending'|'active', by, date, ts}
+    // ============================================================
+    function duoToday() { return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' }); }
+    function duoKey(a, b) { a = +a; b = +b; return a < b ? `${a}_${b}` : `${b}_${a}`; }
+    function duoListToday() {
+      const t = duoToday();
+      return Object.entries(state.duos || {})
+        .filter(([k, d]) => d && d.date === t)
+        .map(([k, d]) => ({ ...d, key: k }));
+    }
+    function duoName(id) { const p = getPlayer(+id); return p ? p.name : '#' + id; }
+
+    function renderMyDuo(myId) {
+      const box = document.getElementById('my-duo-box');
+      if (!box) return;
+      const mine = duoListToday().filter(d => +d.a === myId || +d.b === myId);
+      const active   = mine.find(d => d.status === 'active');
+      const incoming = mine.filter(d => d.status === 'pending' && +d.by !== myId);
+      const outgoing = mine.find(d => d.status === 'pending' && +d.by === myId);
+      const other = d => (+d.a === myId ? +d.b : +d.a);
+      const btn = (bg, color, label, onclick) =>
+        `<button onclick="${onclick}" style="background:${bg};color:${color};border:none;border-radius:8px;padding:6px 11px;font-size:12px;font-weight:700;cursor:pointer;">${label}</button>`;
+      const wrap = (inner, border) =>
+        `<div style="background:rgba(139,92,246,0.12);border:1px solid ${border || 'rgba(139,92,246,0.35)'};border-radius:10px;padding:8px 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">${inner}</div>`;
+
+      let html = '';
+      if (active) {
+        html += wrap(`<div style="flex:1;color:#fff;font-size:13px;">🤝 Duo กับ <b style="color:#c4b5fd;">${esc(duoName(other(active)))}</b><div style="font-size:10px;opacity:0.6;">สุ่มคู่จะได้อยู่ทีมเดียวกัน</div></div>`
+          + btn('rgba(255,255,255,0.1)', '#fca5a5', 'แยกคู่', `duoCancel('${active.key}', true)`));
+      }
+      incoming.forEach(d => {
+        html += `<div style="margin-top:${html ? 6 : 0}px;">` + wrap(`<div style="flex:1;color:#fff;font-size:13px;">📩 <b>${esc(duoName(d.by))}</b> ขอจับ Duo กับคุณ</div>`
+          + btn('#10b981', '#fff', 'ตกลง', `duoAccept('${d.key}')`)
+          + btn('rgba(255,255,255,0.1)', '#ddd', 'ไม่', `duoCancel('${d.key}')`), 'rgba(251,191,36,0.6)') + `</div>`;
+      });
+      if (!active && outgoing) {
+        html += `<div style="margin-top:${html ? 6 : 0}px;">` + wrap(`<div style="flex:1;color:#fff;font-size:13px;">⏳ รอ <b>${esc(duoName(other(outgoing)))}</b> ตอบรับ Duo</div>`
+          + btn('rgba(255,255,255,0.1)', '#ddd', 'ยกเลิก', `duoCancel('${outgoing.key}')`)) + `</div>`;
+      }
+      if (!active && !outgoing) {
+        html += `<button onclick="duoOpenPicker()" style="width:100%;margin-top:${html ? 6 : 0}px;background:rgba(139,92,246,0.15);border:1px solid rgba(139,92,246,0.45);color:#c4b5fd;border-radius:10px;padding:8px;font-size:12px;font-weight:700;cursor:pointer;">🤝 ขอจับ Duo (อยู่ทีมเดียวกัน)</button>`;
+      }
+      box.innerHTML = html;
+    }
+
+    function _duoMyId() { return watchedIds.size > 0 ? +[...watchedIds][0] : null; }
+
+    window.duoOpenPicker = function() {
+      const myId = _duoMyId();
+      if (!myId) { showToast('⚠️ กรุณาเข้าระบบก่อน', '#f59e0b'); return; }
+      const inActive = new Set(duoListToday().filter(d => d.status === 'active').flatMap(d => [+d.a, +d.b]));
+      const list = (state.players || []).filter(p => p.isCheckedIn && +p.id !== myId && !inActive.has(+p.id));
+
+      const old = document.getElementById('duo-picker-modal');
+      if (old) old.remove();
+      const ov = document.createElement('div');
+      ov.id = 'duo-picker-modal';
+      ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.8);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
+      ov.innerHTML = `
+        <div style="background:rgba(20,30,50,0.98);border:1px solid rgba(139,92,246,0.45);border-radius:18px;padding:16px;max-width:380px;width:100%;max-height:80vh;display:flex;flex-direction:column;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <div style="color:#fff;font-weight:800;font-size:15px;">🤝 เลือกคู่ Duo</div>
+            <button id="duo-close" style="background:rgba(255,255,255,0.1);border:none;color:#fff;width:30px;height:30px;border-radius:50%;cursor:pointer;">✕</button>
+          </div>
+          <div style="color:rgba(255,255,255,0.55);font-size:11px;margin-bottom:10px;">อีกฝ่ายต้องกด "ตกลง" ก่อน · ใช้เฉพาะวันนี้ · แยกคู่ได้ตลอด</div>
+          <div style="overflow-y:auto;display:flex;flex-direction:column;gap:5px;-webkit-overflow-scrolling:touch;">
+            ${list.length ? list.map(p => `
+              <div class="duo-row" data-duo-pid="${+p.id}" style="background:rgba(255,255,255,0.05);border-radius:10px;padding:10px 12px;display:flex;align-items:center;gap:10px;cursor:pointer;-webkit-tap-highlight-color:transparent;">
+                ${renderAvatar(p, 'sm')}
+                <span style="flex:1;color:#fff;font-weight:700;font-size:14px;">${esc(p.name)}</span>
+                <span style="background:rgba(255,255,255,0.1);color:#ddd;padding:2px 8px;border-radius:5px;font-size:10px;font-weight:800;">${esc(p.skill)}</span>
+              </div>`).join('') : '<div style="color:rgba(255,255,255,0.4);text-align:center;padding:20px;font-size:13px;">ไม่มีผู้เล่นที่เลือกได้</div>'}
+          </div>
+        </div>`;
+      document.body.appendChild(ov);
+      const close = () => ov.remove();
+      ov.querySelector('#duo-close').onclick = close;
+      ov.addEventListener('click', e => {
+        if (e.target === ov) { close(); return; }
+        const row = e.target.closest('.duo-row');
+        if (!row) return;
+        const pid = +row.dataset.duoPid;
+        if (!confirm(`ขอจับ Duo กับ ${duoName(pid)} ?`)) return;
+        close();
+        duoSendRequest(myId, pid);
+      });
+    };
+
+    function duoSendRequest(myId, pid) {
+      const up = {};
+      // ยกเลิกคำขอเดิมที่ตัวเองส่งไว้ (ส่งได้ทีละคน)
+      duoListToday().forEach(d => { if (d.status === 'pending' && +d.by === myId) up[d.key] = null; });
+      up[duoKey(myId, pid)] = { a: Math.min(myId, pid), b: Math.max(myId, pid), status: 'pending', by: myId, date: duoToday(), ts: Date.now() };
+      db.ref('badmintonState/duos').update(up)
+        .then(() => showToast(`📩 ส่งคำขอ Duo ถึง ${duoName(pid)} แล้ว`, '#8b5cf6'))
+        .catch(e => showToast('❌ ส่งไม่สำเร็จ: ' + (e.message || e), '#ef4444'));
+    }
+
+    window.duoAccept = function(key) {
+      const d = duoListToday().find(x => x.key === key);
+      if (!d) return;
+      const a = +d.a, b = +d.b;
+      const up = {};
+      // ลบ Duo/คำขออื่นของทั้งสองคน
+      duoListToday().forEach(x => { if (x.key !== key && [+x.a, +x.b].some(id => id === a || id === b)) up[x.key] = null; });
+      up[key] = { ...d, status: 'active', ts: Date.now() };
+      delete up[key].key;
+      db.ref('badmintonState/duos').update(up)
+        .then(() => showToast(`🤝 จับ Duo กับ ${duoName(+d.by)} แล้ว!`, '#10b981'))
+        .catch(e => showToast('❌ ไม่สำเร็จ: ' + (e.message || e), '#ef4444'));
+    };
+
+    window.duoCancel = function(key, ask) {
+      if (ask && !confirm('แยกคู่ Duo ?')) return;
+      db.ref('badmintonState/duos/' + key).remove()
+        .then(() => showToast('แยก/ยกเลิก Duo แล้ว', '#64748b'))
+        .catch(e => showToast('❌ ไม่สำเร็จ: ' + (e.message || e), '#ef4444'));
+    };
 
     // ── 🔔 Notification Status + Test ───────────────────────
     function updateNotifStatusBadge() {
@@ -2680,9 +2815,7 @@
 
     window.testNotification = function() {
       if (Notification.permission !== 'granted') {
-        if (typeof requestNotificationPermission === 'function') {
-          requestNotificationPermission();
-        }
+        requestPushPermission().then(g => { if (g) watchedIds.forEach(pid => registerFCMToken(pid)); updateNotifBadge(); });
         return;
       }
       // ส่ง test notification ผ่าน SW
@@ -4396,11 +4529,10 @@
         // FCM token จริงจะถูก update ทับเมื่อ registerFCMToken เสร็จ
         const _didQuick = localStorage.getItem('bb-device-id');
         if (_didQuick) {
-          db.ref(`pushTokens/${pid}/${_didQuick}`).set({
-            token: 'pending',  // จะถูก update ทับเมื่อ FCM ได้ token จริง
-            ts: Date.now(),
-            device: navigator.userAgent.substring(0, 100),
-            pending: true
+          // ✅ FIX: ไม่เขียน 'pending' ทับ token จริงที่มีอยู่แล้ว
+          db.ref(`pushTokens/${pid}/${_didQuick}`).transaction(cur => {
+            if (cur && cur.token && cur.token !== 'pending') return;
+            return { token: 'pending', ts: Date.now(), device: navigator.userAgent.substring(0, 100), pending: true };
           }).catch(()=>{});
         }
 
